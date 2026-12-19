@@ -2,6 +2,7 @@ import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 import asyncio
+import io
 import os
 import re
 import threading
@@ -84,6 +85,14 @@ RESPONSES = {
     "goal_set": "✅ Günlük mesaj hedefi **{goal}** olarak ayarlandı. Şu an: {count}/{goal}",
     "goal_pending": "⏳ Hedef **{goal}** olarak ayarlandı ({count}/{goal}) ama kanal açıklaması şu an güncellenemedi, birkaç dakika içinde otomatik güncellenecek.\n{error}",
     "voice_channel_unsupported": "❌ Bu komut sadece ses kanalının yazı sohbetinde kullanılabilir.",
+
+    # ── Bot konuşma modu (/botkonus) ──
+    "botkonus_on": "🗣️ Bot konuşma modu **açık**. Bu kanalda yazdığın her şey (yanıtlar, GIF, resim, video, dosya dahil) botun ağzından gider. Kapatmak için tekrar `/botkonus` yaz. {minutes} dk yazmazsan kendiliğinden kapanır.",
+    "botkonus_off": "🔇 Bot konuşma modu kapandı.",
+    "botkonus_admin_only": "❌ Bu komutu sadece yöneticiler kullanabilir.",
+    "botkonus_channel_unsupported": "❌ Bu kanalda bot konuşma modu kullanılamaz.",
+    "botkonus_missing_perms": "❌ Botun bu kanalda şu yetkileri yok: {perms}",
+    "botkonus_too_big": "{member} dosyalar çok büyük, mesajın aktarılamadı.",
 }
 
 # ───────────────────────────────────────────────
@@ -123,6 +132,13 @@ GOAL_TOPIC_PREFIX       = "gunluk mesaj hedefi"   # kanal açıklaması: "gunluk
 GOAL_TIMEZONE           = timezone(timedelta(hours=3))   # gün sınırı: Türkiye saati (UTC+3), gece 00:00'da sıfırlanır
 GOAL_TOPIC_MIN_INTERVAL = 300     # kanal açıklaması en sık bu kadar saniyede bir güncellenir (Discord sınırı: 10 dk'da 2 değişiklik)
 GOAL_COUNT_SCAN_LIMIT   = 10000   # açılışta bugünkü mesajları saymak için taranacak en fazla mesaj
+
+# ── Bot konuşma modu (/botkonus) ──
+BOTKONUS_ADMIN_ONLY       = False   # True yaparsan sadece yöneticiler kullanabilir
+BOTKONUS_IDLE_MINUTES     = 20      # bu kadar süre yazmazsan mod kendiliğinden kapanır
+BOTKONUS_BLOCKED_CHANNELS = {IMAGE_LOG_CHANNEL_ID, POSTING_DATA_CHANNEL_ID, POSTING_CREATE_CHANNEL_ID}
+# @everyone / @here / rol etiketi çalışmaz, kişi etiketi çalışır, yanıt verilen kişiye bildirim gitmez
+BOTKONUS_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False)
 
 # Posting sahibinin kanalındaki yetkileri
 OWNER_PERMS = dict(
@@ -183,6 +199,9 @@ button_cooldowns = {}      # kullanıcı id -> butona son basış zamanı (time.
 voice_records = {}
 creating_voices = set()    # şu an ses kanalı oluşturulan kullanıcı id'leri
 voice_cooldowns = {}       # kullanıcı id -> oluşturma kanalına son giriş zamanı
+
+botkonus_sessions = {}     # kullanıcı id -> {"channel_id", "last"} (bot konuşma modu açık olanlar)
+botkonus_skip_goal = set() # /botkonus ile silinen mesaj id'leri (günlük hedeften düşülmesin)
 
 # Günlük mesaj hedefi: goal=None ise sistem kapalıdır (hedef açılışta kanal açıklamasından geri okunur)
 goal_state = {"goal": None, "count": 0, "day": None, "dirty": False, "last_text": None, "last_edit": 0.0}
@@ -1463,6 +1482,115 @@ async def before_bump_check():
     await bot.wait_until_ready()
 
 # ───────────────────────────────────────────────
+#  BOT KONUŞMA MODU (/botkonus)
+# ───────────────────────────────────────────────
+#  Mod açıkken kullanıcının o kanaldaki mesajları botun ağzından yeniden gönderilir,
+#  asıl mesaj silinir. Yanıtlar (reply), GIF, resim, video, dosya ve çıkartmalar korunur.
+#  Kim ne yazdığı log kanalına düşer.
+# ───────────────────────────────────────────────
+
+
+def botkonus_alive(user_id: int, channel_id: int) -> bool:
+    """Kullanıcının bu kanalda açık ve süresi dolmamış bir modu var mı?"""
+    session = botkonus_sessions.get(user_id)
+    if session is None or session["channel_id"] != channel_id:
+        return False
+    if time.monotonic() - session["last"] > BOTKONUS_IDLE_MINUTES * 60:
+        botkonus_sessions.pop(user_id, None)
+        return False
+    return True
+
+
+def botkonus_active(message: discord.Message) -> bool:
+    return botkonus_alive(message.author.id, message.channel.id)
+
+
+async def sticker_to_file(sticker: discord.StickerItem) -> discord.File:
+    """Çıkartmayı resim dosyası olarak indirir (orijinal çözünürlük, animasyonlular animasyonlu kalır)."""
+    if sticker.format is discord.StickerFormatType.lottie:
+        # Lottie (Discord'un hazır çıkartmaları) resim değildir, bu yüzden PNG önizlemesi istenir
+        data = await bot.http.get_from_cdn(f"https://media.discordapp.net/stickers/{sticker.id}.png?size=320")
+        ext = "png"
+    else:
+        data = await sticker.read()
+        ext = "gif" if sticker.format is discord.StickerFormatType.gif else "png"
+    return discord.File(io.BytesIO(data), filename=f"sticker_{sticker.id}.{ext}")
+
+
+async def botkonus_relay(message: discord.Message):
+    botkonus_sessions[message.author.id]["last"] = time.monotonic()
+    channel = message.channel
+    content = message.content or ""
+
+    if not content and not message.attachments and not message.stickers:
+        return
+
+    if sum(a.size for a in message.attachments) > message.guild.filesize_limit:
+        await channel.send(
+            RESPONSES["botkonus_too_big"].format(member=message.author.mention),
+            delete_after=8,
+            allowed_mentions=NO_PINGS,
+        )
+        return
+
+    # Dosyaları silmeden ÖNCE indir (mesaj silinince bağlantıları ölür)
+    try:
+        files = [await a.to_file(spoiler=a.is_spoiler()) for a in message.attachments]
+        for sticker in message.stickers:
+            files.append(await sticker_to_file(sticker))
+    except Exception as e:
+        print(f"⚠️ /botkonus dosyaları indirilemedi: {e!r}")
+        return   # orijinal mesaj olduğu gibi kalır
+    if len(files) > 10:
+        return   # Discord tek mesajda en fazla 10 dosya kabul eder, mesaj olduğu gibi kalır
+
+    # Yanıt (reply): Discord'un kendi yanıt gösterimi, üstte küçük yazıyla kullanıcı adı ve mesaj önizlemesi
+    reference = None
+    ref = message.reference
+    if ref is not None and ref.message_id is not None:
+        reference = discord.MessageReference(
+            message_id=ref.message_id,
+            channel_id=ref.channel_id or channel.id,
+            guild_id=message.guild.id,
+            fail_if_not_exists=False,
+        )
+
+    # 2000 karakterden uzun mesajlar parçalanır (Nitro'lu kullanıcılar 4000 yazabilir)
+    chunks = [content[i:i + 2000] for i in range(0, len(content), 2000)] or [""]
+    try:
+        for i, chunk in enumerate(chunks):
+            is_last = i == len(chunks) - 1
+            await channel.send(
+                chunk or None,
+                files=files if (is_last and files) else None,
+                reference=reference if i == 0 else None,
+                allowed_mentions=BOTKONUS_MENTIONS,
+            )
+    except Exception as e:
+        print(f"❌ /botkonus mesajı gönderilemedi: {e!r}")
+        return   # orijinal mesaj silinmez, mesaj kaybolmaz
+
+    # Orijinal mesaj günlük hedefe zaten sayıldı; silinince tekrar düşülmesin
+    botkonus_skip_goal.add(message.id)
+    try:
+        await message.delete()
+    except Exception as e:
+        botkonus_skip_goal.discard(message.id)
+        print(f"⚠️ /botkonus orijinal mesaj silinemedi: {e!r}")
+
+    # Kim ne yazdı: log kanalına (dosyalar zaten mevcut medya logu ile loglanıyor)
+    if content:
+        log_channel = await get_channel_safe(IMAGE_LOG_CHANNEL_ID)
+        if log_channel is not None:
+            try:
+                await log_channel.send(
+                    f"🗣️ **/botkonus:** {message.author.mention} (`{message.author}`) → {channel.mention}\n{content[:1500]}",
+                    allowed_mentions=NO_PINGS,
+                )
+            except Exception as e:
+                print(f"⚠️ /botkonus logu yazılamadı: {e!r}")
+
+# ───────────────────────────────────────────────
 #  EVENTS
 # ───────────────────────────────────────────────
 
@@ -1565,6 +1693,17 @@ async def on_message(message: discord.Message):
             await log_attachments(message)
         await log_gifs(message)
 
+    # /botkonus modu açıksa mesaj botun ağzından yeniden gönderilir
+    if (
+        message.guild is not None
+        and message.guild.id == GUILD_ID
+        and not message.author.bot
+        and message.type in (discord.MessageType.default, discord.MessageType.reply)
+        and botkonus_active(message)
+    ):
+        await botkonus_relay(message)
+        return
+
     await bot.process_commands(message)
 
 
@@ -1593,6 +1732,9 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
 
 @bot.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    if payload.message_id in botkonus_skip_goal:
+        botkonus_skip_goal.discard(payload.message_id)
+        return   # /botkonus ile silinen mesaj hedeften düşülmez
     if payload.guild_id == GUILD_ID and payload.channel_id == WELCOME_CHANNEL_ID:
         goal_message_removed(payload.message_id, payload.cached_message)
 
@@ -1696,6 +1838,43 @@ async def check_bump(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     result = await perform_bump_check()
     await interaction.followup.send(f"🔍 **Debug Sonucu:**\n```text\n{result}\n```", ephemeral=True)
+
+
+@bot.tree.command(name="botkonus", description="Botun ağzından konuşma modunu açar ya da kapatır.")
+async def botkonus(interaction: discord.Interaction):
+    user = interaction.user
+    channel = interaction.channel
+    guild = interaction.guild
+
+    if guild is None:
+        return
+    if BOTKONUS_ADMIN_ONLY and not user.guild_permissions.administrator:
+        await interaction.response.send_message(RESPONSES["botkonus_admin_only"], ephemeral=True)
+        return
+
+    # Bu kanalda zaten açıksa kapat
+    if botkonus_alive(user.id, channel.id):
+        botkonus_sessions.pop(user.id, None)
+        await interaction.response.send_message(RESPONSES["botkonus_off"], ephemeral=True)
+        return
+
+    if channel.id in BOTKONUS_BLOCKED_CHANNELS or not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        await interaction.response.send_message(RESPONSES["botkonus_channel_unsupported"], ephemeral=True)
+        return
+
+    # Mesajı silip yeniden gönderebilmesi için botun bu yetkileri olmalı
+    perms = channel.permissions_for(guild.me)
+    missing = [p for p in ("send_messages", "manage_messages", "attach_files", "embed_links") if not getattr(perms, p)]
+    if missing:
+        await interaction.response.send_message(
+            RESPONSES["botkonus_missing_perms"].format(perms=", ".join(missing)), ephemeral=True
+        )
+        return
+
+    botkonus_sessions[user.id] = {"channel_id": channel.id, "last": time.monotonic()}
+    await interaction.response.send_message(
+        RESPONSES["botkonus_on"].format(minutes=BOTKONUS_IDLE_MINUTES), ephemeral=True
+    )
 
 
 @bot.tree.command(name="gunlukhedef", description="Karşılama kanalı için günlük mesaj hedefini ayarlar.")
