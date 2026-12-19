@@ -1923,7 +1923,7 @@ async def botkonus(interaction: discord.Interaction):
 
     # Mesajı silip yeniden gönderebilmesi için botun bu yetkileri olmalı
     perms = channel.permissions_for(guild.me)
-        missing = [p for p in ("send_messages", "manage_messages", "attach_files", "embed_links", "manage_webhooks") if not getattr(perms, p)]
+    missing = [p for p in ("send_messages", "manage_messages", "attach_files", "embed_links", "manage_webhooks") if not getattr(perms, p)]
     if missing:
         await interaction.response.send_message(
             RESPONSES["botkonus_missing_perms"].format(perms=", ".join(missing)), ephemeral=True
