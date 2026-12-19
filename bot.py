@@ -202,6 +202,7 @@ voice_cooldowns = {}       # kullanıcı id -> oluşturma kanalına son giriş z
 
 botkonus_sessions = {}     # kullanıcı id -> {"channel_id", "last"} (bot konuşma modu açık olanlar)
 botkonus_skip_goal = set() # /botkonus ile silinen mesaj id'leri (günlük hedeften düşülmesin)
+botkonus_webhooks = {}     # ana kanal id -> webhook (/botkonus için)
 
 # Günlük mesaj hedefi: goal=None ise sistem kapalıdır (hedef açılışta kanal açıklamasından geri okunur)
 goal_state = {"goal": None, "count": 0, "day": None, "dirty": False, "last_text": None, "last_edit": 0.0}
@@ -1515,7 +1516,52 @@ async def sticker_to_file(sticker: discord.StickerItem) -> discord.File:
         data = await sticker.read()
         ext = "gif" if sticker.format is discord.StickerFormatType.gif else "png"
     return discord.File(io.BytesIO(data), filename=f"sticker_{sticker.id}.{ext}")
+def botkonus_parent_id(channel) -> int:
+    return channel.parent_id if isinstance(channel, discord.Thread) else channel.id
 
+
+async def get_botkonus_webhook(channel) -> discord.Webhook:
+    """Kanalın 'botkonus' webhook'unu bulur, yoksa oluşturur (başlıklarda ana kanalın webhook'u kullanılır)."""
+    parent = channel.parent if isinstance(channel, discord.Thread) else channel
+    hook = botkonus_webhooks.get(parent.id)
+    if hook is not None:
+        return hook
+    for existing in await parent.webhooks():
+        if existing.name == "botkonus" and existing.token:
+            hook = existing
+            break
+    if hook is None:
+        hook = await parent.create_webhook(name="botkonus", reason="/botkonus")
+    botkonus_webhooks[parent.id] = hook
+    return hook
+
+
+def botkonus_username(member: discord.Member) -> str:
+    name = member.display_name.strip() or member.name
+    # Discord webhook adında "discord" ve "clyde" kelimelerine izin vermez
+    name = re.sub(r"(?i)(discord|clyde)", lambda m: m.group(0)[0] + "\u200b" + m.group(0)[1:], name)
+    return name[:80]
+
+
+async def botkonus_reply_line(message: discord.Message) -> str:
+    """Webhook mesajları Discord'un yanıt özelliğini kullanamaz: üste küçük yazıyla yanıtlanan kişi ve önizleme eklenir."""
+    ref = message.reference
+    if ref is None or ref.message_id is None:
+        return ""
+    target = ref.resolved if isinstance(ref.resolved, discord.Message) else None
+    if target is None:
+        try:
+            target = await message.channel.fetch_message(ref.message_id)
+        except Exception:
+            return "-# ↪ *silinmiş bir mesaja yanıt*"
+    snippet = " ".join((target.content or "").split())
+    snippet = discord.utils.escape_mentions(discord.utils.escape_markdown(snippet))
+    if len(snippet) > 60:
+        snippet = snippet[:57] + "..."
+    if not snippet:
+        snippet = "📎 dosya" if (target.attachments or target.embeds) else "mesaj"
+    name = discord.utils.escape_markdown(target.author.display_name)
+    return f"-# ↪ [{name}]({target.jump_url}) {snippet}"
 
 async def botkonus_relay(message: discord.Message):
     botkonus_sessions[message.author.id]["last"] = time.monotonic()
@@ -1544,32 +1590,43 @@ async def botkonus_relay(message: discord.Message):
     if len(files) > 10:
         return   # Discord tek mesajda en fazla 10 dosya kabul eder, mesaj olduğu gibi kalır
 
-    # Yanıt (reply): Discord'un kendi yanıt gösterimi, üstte küçük yazıyla kullanıcı adı ve mesaj önizlemesi
-    reference = None
-    ref = message.reference
-    if ref is not None and ref.message_id is not None:
-        reference = discord.MessageReference(
-            message_id=ref.message_id,
-            channel_id=ref.channel_id or channel.id,
-            guild_id=message.guild.id,
-            fail_if_not_exists=False,
-        )
-
+        # Yanıt (reply): üste küçük yazıyla yanıtlanan kişi ve mesaj önizlemesi
+    reply_line = await botkonus_reply_line(message)
+    body = (reply_line + "\n" if reply_line else "") + content
     # 2000 karakterden uzun mesajlar parçalanır (Nitro'lu kullanıcılar 4000 yazabilir)
-    header = f"🗣️ **{discord.utils.escape_markdown(message.author.display_name)}**\n"
-    body = header + content
-    chunks = [body[i:i + 2000] for i in range(0, len(body), 2000)]
-    try:
-        for i, chunk in enumerate(chunks):
-            is_last = i == len(chunks) - 1
-            await channel.send(
-                chunk or None,
-                files=files if (is_last and files) else None,
-                reference=reference if i == 0 else None,
-                allowed_mentions=BOTKONUS_MENTIONS,
-            )
-    except Exception as e:
-        print(f"❌ /botkonus mesajı gönderilemedi: {e!r}")
+    chunks = [body[i:i + 2000] for i in range(0, len(body), 2000)] or [""]
+
+    author = message.author
+    kwargs = dict(
+        username=botkonus_username(author),
+        avatar_url=author.display_avatar.url,
+        allowed_mentions=BOTKONUS_MENTIONS,
+    )
+    if isinstance(channel, discord.Thread):
+        kwargs["thread"] = channel
+
+    sent = False
+    for attempt in range(2):
+        try:
+            hook = await get_botkonus_webhook(channel)
+            for i, chunk in enumerate(chunks):
+                is_last = i == len(chunks) - 1
+                await hook.send(
+                    chunk or discord.utils.MISSING,
+                    files=files if (is_last and files) else discord.utils.MISSING,
+                    **kwargs,
+                )
+            sent = True
+            break
+        except discord.NotFound:
+            # Webhook silinmiş olabilir: önbelleği temizle ve bir kez daha dene
+            botkonus_webhooks.pop(botkonus_parent_id(channel), None)
+            for f in files:
+                f.reset()
+        except Exception as e:
+            print(f"❌ /botkonus mesajı gönderilemedi: {e!r}")
+            break
+    if not sent:
         return   # orijinal mesaj silinmez, mesaj kaybolmaz
 
     # Orijinal mesaj günlük hedefe zaten sayıldı; silinince tekrar düşülmesin
@@ -1866,7 +1923,7 @@ async def botkonus(interaction: discord.Interaction):
 
     # Mesajı silip yeniden gönderebilmesi için botun bu yetkileri olmalı
     perms = channel.permissions_for(guild.me)
-    missing = [p for p in ("send_messages", "manage_messages", "attach_files", "embed_links") if not getattr(perms, p)]
+        missing = [p for p in ("send_messages", "manage_messages", "attach_files", "embed_links", "manage_webhooks") if not getattr(perms, p)]
     if missing:
         await interaction.response.send_message(
             RESPONSES["botkonus_missing_perms"].format(perms=", ".join(missing)), ephemeral=True
