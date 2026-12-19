@@ -1556,7 +1556,9 @@ async def botkonus_relay(message: discord.Message):
         )
 
     # 2000 karakterden uzun mesajlar parçalanır (Nitro'lu kullanıcılar 4000 yazabilir)
-    chunks = [content[i:i + 2000] for i in range(0, len(content), 2000)] or [""]
+    header = f"🗣️ **{discord.utils.escape_markdown(message.author.display_name)}**\n"
+    body = header + content
+    chunks = [body[i:i + 2000] for i in range(0, len(body), 2000)]
     try:
         for i, chunk in enumerate(chunks):
             is_last = i == len(chunks) - 1
